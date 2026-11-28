@@ -50,6 +50,10 @@ import io
 import json
 import os
 import random
+import secrets
+import hmac
+import stat
+import urllib.parse
 import re
 import sys
 import tempfile
@@ -71,8 +75,15 @@ BRIDGE = os.environ.get(
     "ILINK_DATA_DIR",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"),
 )
-os.makedirs(BRIDGE, exist_ok=True)
-os.makedirs(os.path.join(BRIDGE, "media"), exist_ok=True)
+os.umask(0o077)
+def _private_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    if os.path.islink(path) or not os.path.isdir(path):
+        raise RuntimeError("Unsafe private directory")
+    os.chmod(path, 0o700)
+
+_private_dir(BRIDGE)
+_private_dir(os.path.join(BRIDGE, "media"))
 SESSION_FILE = os.path.join(BRIDGE, "session.json")
 CONTACTS_FILE = os.path.join(BRIDGE, "contacts.json")  # from_user_id -> {context_token, updated_at}
 SEEN_FILE = os.path.join(BRIDGE, "seen_ids.json")  # delivered inbound message_ids (dedupe)
@@ -125,6 +136,24 @@ def _parse_aes_key(aes_key_b64: str) -> bytes:
     raise ValueError(f"bad aes_key length: {len(raw)}")
 
 
+def _validate_wechat_url(url, allowed_hosts):
+    p = urllib.parse.urlsplit(url)
+    if (p.scheme != "https" or p.hostname not in allowed_hosts
+            or p.username is not None or p.password is not None
+            or p.port not in (None, 443)):
+        raise ValueError("Untrusted WeChat URL")
+    return url
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "Redirect refused", headers, fp)
+
+def _wechat_open(req, timeout, hosts):
+    _validate_wechat_url(req.full_url, hosts)
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect()
+    ).open(req, timeout=timeout)
+
 def _http_get_range(url, start=0, timeout=60):
     """GET url, optionally resuming from byte offset `start`.
     Returns (status, data, total_len_or_None, complete_bool). IncompleteRead 被内部消化为 complete=False。"""
@@ -133,7 +162,7 @@ def _http_get_range(url, start=0, timeout=60):
     if start:
         req_headers["Range"] = f"bytes={start}-"
     req = urllib.request.Request(url, headers=req_headers)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _wechat_open(req, timeout, {"novac2c.cdn.weixin.qq.com"}) as r:
         status = r.status
         total = None
         cr = r.headers.get("Content-Range")  # e.g. "bytes 100-99183/99184"
@@ -151,7 +180,9 @@ def _http_get_range(url, start=0, timeout=60):
                 except ValueError:
                     pass
         try:
-            data = r.read()
+            data = r.read(MEDIA_MAX_BYTES + 1)
+            if len(data) > MEDIA_MAX_BYTES:
+                raise ValueError("Media too large")
             complete = True
         except IncompleteRead as e:
             data = e.partial or b""
@@ -234,6 +265,8 @@ def download_media_item(item: dict, item_type: int):
         fname = sub.get("file_name") or ""
         if "." in fname:
             ext = fname.rsplit(".", 1)[-1][:8]
+            if not re.fullmatch(r"[A-Za-z0-9]{1,8}", ext):
+                ext = "bin"
     os.makedirs(MEDIA_DIR, exist_ok=True)
     path = os.path.join(MEDIA_DIR, f"{int(time.time())}_{random.randint(0, 0xFFFFFF):06x}.{ext}")
     with open(path, "wb") as f:
@@ -536,6 +569,9 @@ def cmd_version_check(notify=False):
     release-notes excerpt and the install question, and a successful
     send writes an update_offer marker (tag, owners, time) that the
     worker uses to recognize an affirmative reply as 'install it'."""
+    print("SECURE_BUILD: remote updates and in-place rollback disabled; deploy reviewed commit offline")
+    return 1
+
     rel = _fetch_latest_release()
     tag = (rel or {}).get("tag_name")
     if not tag:
@@ -808,6 +844,9 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
     refuses older tags (never downgrade) and tags with '/' or '..'.
     script_path defaults to the running script file (tests pass a temp
     path so the repo file is never touched)."""
+    print("SECURE_BUILD: remote updates and in-place rollback disabled; deploy reviewed commit offline")
+    return 1
+
     tag = (tag or "").strip()
     if not tag or "/" in tag or ".." in tag:
         print("UPDATE_FAILED:bad_tag")
@@ -1482,7 +1521,9 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
             clear_bind_state()  # stale claim whose owner file is gone
 
         wait_secs = max(0, int(wait_secs))
+        bind_code = secrets.token_urlsafe(18)
         print(f"BIND_WAITING:{wait_secs}", flush=True)
+        print(f"BIND_CODE:{bind_code}", flush=True)
         deadline = time.time() + wait_secs
         buf = s.get("cursor", "")
         while time.time() < deadline:
@@ -1509,6 +1550,9 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
                 if not sender:
                     continue
                 if winner is None:
+                    texts = [str((i.get("text_item") or {}).get("text", "")) for i in (m.get("item_list") or []) if i.get("type") == 1]
+                    if len(texts) != 1 or not hmac.compare_digest(texts[0].strip().encode(), bind_code.encode()):
+                        continue
                     winner = sender
                     winner_ctx = m.get("context_token")
                 elif sender == winner:
@@ -1574,7 +1618,7 @@ def api(method, path, body=None, token=None, timeout=40):
     url = f"{BASE_URL}/{path}"
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, headers=headers(token), method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _wechat_open(req, timeout, {"ilinkai.weixin.qq.com"}) as r:
         return json.loads(r.read().decode())
 
 
@@ -1643,7 +1687,7 @@ def _follow_login_redirect(redirect):
     try:
         if redirect.startswith("http"):
             req = urllib.request.Request(redirect, method="GET")
-            with urllib.request.urlopen(req, timeout=35) as resp:
+            with _wechat_open(req, 35, {"ilinkai.weixin.qq.com"}) as resp:
                 return json.loads(resp.read().decode())
         return api("GET", redirect, timeout=35)
     except Exception:
@@ -2426,6 +2470,9 @@ def _validate_send_text(text):
 @_keyed_send_locked
 def cmd_proactive(to_user_id, text, key=None):
     """主动推送：先用缓存的 context_token，失败则去掉 token 重试一次。"""
+    if to_user_id not in load_owner_ids():
+        print("RECIPIENT_NOT_ALLOWED")
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -2533,6 +2580,9 @@ def cmd_send(to_user_id, context_token, text, key=None):
     key 不为空时：账本已有该 key 的成功记录直接返回已发送，不再调用 API；
     否则先落意图（含固定 client_id）再发送，成功后标记已发送——重试复用
     同一 client_id，服务端去重兜底，崩溃窗口也不重复投递。"""
+    if to_user_id not in load_owner_ids():
+        print("RECIPIENT_NOT_ALLOWED")
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -2662,6 +2712,9 @@ def cmd_typing(to_user_id, status_word):
     if status is None:
         print("TYPING_BAD_STATUS")
         return 2
+    if to_user_id not in load_owner_ids():
+        print("RECIPIENT_NOT_ALLOWED")
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -2765,7 +2818,7 @@ def _upload_media(to_user_id, data, media_type, token):
         f"{quote(upload_param, safe='')}&filekey={filekey}")
     req = urllib.request.Request(url, data=ciphertext, method="POST",
                                  headers={"Content-Type": "application/octet-stream"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    with _wechat_open(req, 120, {"novac2c.cdn.weixin.qq.com"}) as resp:
         download_param = resp.headers.get("x-encrypted-param")
     if not download_param:
         raise RuntimeError("CDN upload: no x-encrypted-param header")
@@ -2806,6 +2859,9 @@ def _media_item(path, up, media_type, playtime_ms=0):
 @_keyed_send_locked
 def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, key=None):
     """发送图片/视频/文件（回复模式，需 context_token）。"""
+    if to_user_id not in load_owner_ids():
+        print("RECIPIENT_NOT_ALLOWED")
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -2898,6 +2954,9 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
 @_keyed_send_locked
 def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     """主动推送图片/视频/文件：用缓存的 context_token，失败则去掉 token 重试一次。"""
+    if to_user_id not in load_owner_ids():
+        print("RECIPIENT_NOT_ALLOWED")
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -3523,6 +3582,9 @@ def cmd_rollback(hook_dir=None, script_path=None):
     runs best-effort and its verdict is reported (HEALTH:<verdict>)
     without changing the exit code. Prints ROLLBACK_OK:<backup> plus
     RESTORED lines, or ROLLBACK_FAILED:<reason>. Exit 0/1."""
+    print("SECURE_BUILD: remote updates and in-place rollback disabled; deploy reviewed commit offline")
+    return 1
+
     if script_path is None:
         script_path = os.path.abspath(__file__)
     targets = [("ilink.py", script_path)]

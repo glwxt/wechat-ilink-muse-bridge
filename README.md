@@ -1,3 +1,7 @@
+# WeChat Muse Secure Bridge — security candidate v0.1
+
+**Not production-approved.** Independent maintenance fork; do not use upstream one-click Muse deployment. Native Muse hook is not approved until a separate capability-isolated worker is implemented and verified. See [secure deployment](docs/SECURE-DEPLOYMENT.md). The original README below is retained for attribution and protocol reference only; its setup and update instructions are superseded.
+
 # wechat-ilink-muse-bridge
 
 [![CI](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml)
